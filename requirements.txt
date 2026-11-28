@@ -1,8 +1,11 @@
-streamlit>=1.50,<2
-pandas>=2.1,<3
-numpy>=1.26,<3
-requests>=2.31
-urllib3>=2
-scipy>=1.11
-fpdf2>=2.7,<3
-pyarrow>=14
+# Dépendances d'exécution — versions testées (Python 3.14.4)
+# Toute modification doit être suivie d'une exécution complète de la suite.
+streamlit==1.67.0
+pandas==2.3.3
+numpy==2.5.5
+requests==2.34.2
+urllib3==2.8.0
+scipy==1.18.1
+fpdf2==2.9.0
+pyarrow==26.0.1
+altair==6.3.0

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 ╔══════════════════════════════════════════════════════════════════════════════╗
-║  BLUESTAR HEDGE FUND GPS — V9.3.7 PRODUCTION-GRADE                           ║
+║  BLUESTAR HEDGE FUND GPS — V10.0.0 PRODUCTION-GRADE                          ║
 ║                                                                              ║
 ║  Base fonctionnelle : V9.1.0 (couche data, cache, votes, MTF, NC,            ║
 ║  grading inchangée hors corrections ci-dessous).                             ║
@@ -34,7 +34,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import html as _html
 import json
@@ -54,7 +53,7 @@ from concurrent.futures import (
     TimeoutError as FutureTimeoutError,
     as_completed,
 )
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from io import BytesIO
@@ -347,9 +346,15 @@ def _log_incident(
 # SECTION 3 — CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════════
 
-APP_VERSION: Final[str] = "9.4.0-PROD"
+APP_VERSION: Final[str] = "10.0.0"
 
-_OANDA_ENV: Final[str] = os.environ.get("OANDA_ENV", "practice").lower()
+_OANDA_ENV_RAW: Final[str] = os.environ.get("OANDA_ENV", "practice")
+_OANDA_ENV: Final[str] = _OANDA_ENV_RAW.strip().lower()
+if _OANDA_ENV not in ("practice", "live"):
+    raise ValueError(
+        f"OANDA_ENV invalide: {_OANDA_ENV_RAW!r} — "
+        "valeurs acceptées: 'practice', 'live'"
+    )
 OANDA_API_URL: Final[str] = (
     "https://api-fxtrade.oanda.com"
     if _OANDA_ENV == "live"
@@ -387,7 +392,9 @@ class HttpConfig:
     rate_limit_refill_per_sec: float = 5.0
     rate_limit_global_burst: int = 80
     rate_limit_global_refill_per_sec: float = 40.0
-    rate_limit_429_cooldown_sec: float = 30.0
+    rate_limit_poll_sec: float = 0.02
+    retry_429_max_attempts: int = 3
+    retry_429_max_wait_sec: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -489,6 +496,12 @@ class OperationalConfig:
     data_max_age_min: int = 10
     snapshot_drift_max_sec: float = 30.0
     analysis_timeout_sec: int = 120
+    run_budget_margin_sec: float = 5.0
+    candle_delay_periods: float = 1.0
+    closed_market_delay_periods: float = 3.0
+    max_consecutive_unknown: int = 3
+    index_candle_delay_periods: float = 3.0
+    price_max_age_sec: float = 120.0
     streamlit_running_flag_ttl_sec: int = 300
     max_workers: int = 5
     pool_drain_grace_sec: float = 10.0
@@ -522,7 +535,12 @@ class TrendConfig:
 # bornes, CFG reste exactement la factory TrendConfig() — la production ne
 # plante JAMAIS pour un problème de config. Le harnais (GPS HARNESS.py) garde
 # sa propre base TrendConfig() pour pouvoir mesurer la baseline historique.
-_PARAMS_FILE = Path(__file__).resolve().parent.parent / "params_final.json"
+_PARAMS_FILE: Final[Path] = Path(__file__).resolve().parent / "params_final.json"
+# Emplacement historique (dossier parent), conservé en repli pour ne pas
+# désactiver une configuration existante.
+_LEGACY_PARAMS_FILE: Final[Path] = (
+    Path(__file__).resolve().parent.parent / "params_final.json"
+)
 _PARAMS_BOUNDS = {
     "mtf": {
         "align_mw_pure": (0.0, 15.0),
@@ -533,34 +551,59 @@ _PARAMS_BOUNDS = {
 }
 
 
+def _resolve_params_file() -> Optional[Path]:
+    """Fichier de paramètres effectif : dossier de app.py, puis dossier parent."""
+    if _PARAMS_FILE.exists():
+        return _PARAMS_FILE
+    if _LEGACY_PARAMS_FILE.exists():
+        _log.warning(
+            "params_final.json trouvé dans le dossier parent (%s) : emplacement "
+            "historique, préférer %s",
+            _LEGACY_PARAMS_FILE, _PARAMS_FILE,
+        )
+        return _LEGACY_PARAMS_FILE
+    return None
+
+
 def _load_deployment_params() -> dict:
     """Lit params_final.json et valide chaque champ contre les bornes.
 
-    Retourne {} (silencieusement) si absent/illisible/invalide -> repli usine.
+    Absent : configuration d'usine (signalée). Présent mais invalide : erreur
+    explicite — jamais de repli silencieux, et les booléens sont refusés.
     """
-    try:
-        if not _PARAMS_FILE.exists():
-            return {}
-        data = json.loads(_PARAMS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data:
-            return {}
-        overlays: dict = {}
-        for sec, vals in data.items():
-            if not isinstance(vals, dict):
-                return {}
-            bounds = _PARAMS_BOUNDS.get(sec)
-            if bounds is None:
-                return {}
-            for k, v in vals.items():
-                if k not in bounds:
-                    return {}
-                lo, hi = bounds[k]
-                if not isinstance(v, (int, float)) or not (lo <= v <= hi):
-                    return {}
-            overlays[sec] = vals
-        return overlays
-    except (OSError, ValueError, json.JSONDecodeError):
+    path = _resolve_params_file()
+    if path is None:
+        _log.warning(
+            "params_final.json absent (%s) : configuration d'usine", _PARAMS_FILE,
+        )
         return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"params_final.json illisible ({path}): {exc}") from exc
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"params_final.json vide ou non-objet ({path})")
+    overlays: dict = {}
+    for sec, vals in data.items():
+        if not isinstance(vals, dict):
+            raise ValueError(f"params_final.json: section {sec!r} non-objet")
+        bounds = _PARAMS_BOUNDS.get(sec)
+        if bounds is None:
+            raise ValueError(f"params_final.json: section inconnue {sec!r}")
+        for k, v in vals.items():
+            if k not in bounds:
+                raise ValueError(f"params_final.json: clé inconnue {sec}.{k}")
+            lo, hi = bounds[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(
+                    f"params_final.json: {sec}.{k} doit être un nombre (reçu {v!r})"
+                )
+            if not (lo <= v <= hi):
+                raise ValueError(
+                    f"params_final.json: {sec}.{k}={v} hors bornes [{lo}, {hi}]"
+                )
+        overlays[sec] = vals
+    return overlays
 
 
 def _apply_deployment_overlay() -> TrendConfig:
@@ -645,7 +688,7 @@ _NUMERIC_DISPLAY_COLS: Final[Tuple[str, ...]] = (
 )
 _INTERNAL_COLS: Final[Tuple[str, ...]] = (
     "_mtf_score", "_mtf_dir", "_active_tfs", "_degraded", "_stale_tfs",
-    "_error_reason",
+    "_error_reason", "_error_code", "_degraded_reasons",
 )
 
 
@@ -732,6 +775,58 @@ class FetchResult:
     df: pd.DataFrame
     is_stale: bool = False
     fetched_at: Optional[datetime] = None
+    error: Optional[str] = None
+    error_code: Optional[IncidentCode] = None
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """Échéance et annulation communes à un run de scan.
+
+    ``deadline`` est exprimée en ``time.monotonic()`` : elle borne l'attente des
+    jetons du limiteur, les réessais 429 et la durée de chaque requête HTTP.
+    """
+
+    stop_event: threading.Event
+    deadline: float
+    # Lot 6 : instances resolues dans le thread principal et partagees avec les
+    # workers (hors runtime Streamlit, elles valent None et le repli s'applique).
+    limiter: Optional[_GlobalRateLimiter] = None
+    cache: Optional[CandleCache] = None
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def cancelled(self) -> bool:
+        return self.stop_event.is_set()
+
+
+_REASON_CODES: Final[Mapping[str, IncidentCode]] = {
+    "E001": IncidentCode.HTTP_TIMEOUT,
+    "E002": IncidentCode.HTTP_ERROR,
+    "E003": IncidentCode.HTTP_RATELIMIT,
+    "E004": IncidentCode.HTTP_AUTH,
+    "E010": IncidentCode.JSON_INVALID,
+    "E020": IncidentCode.DATA_INSUFFICIENT,
+    "E022": IncidentCode.DATA_VALIDATION,
+    "E050": IncidentCode.EXECUTOR_TIMEOUT,
+    "E051": IncidentCode.EXECUTOR_CANCEL,
+    "E052": IncidentCode.SESSION_CLOSED,
+    "E999": IncidentCode.UNKNOWN,
+}
+
+
+def _reason_code(reason: Optional[str]) -> Optional[IncidentCode]:
+    """Code machine associé à une raison ``CODE: texte`` (une seule source)."""
+    if not reason:
+        return None
+    return _REASON_CODES.get(reason[:4])
+
+
+def _new_context(stop_event: Optional[threading.Event] = None) -> RunContext:
+    """Contexte par défaut pour un appel direct (harnais, tests, CLI)."""
+    event = stop_event if stop_event is not None else threading.Event()
+    return RunContext(event, time.monotonic() + float(CFG.ops.analysis_timeout_sec))
 
 
 @dataclass(frozen=True)
@@ -784,6 +879,177 @@ def is_fx_market_open(now: Optional[datetime] = None) -> bool:
         return False
 
     return True
+
+
+_TF_PERIODS: Final[Mapping[str, timedelta]] = {
+    "W": timedelta(days=7),
+    "D": timedelta(days=1),
+    "H4": timedelta(hours=4),
+    "H1": timedelta(hours=1),
+    "M15": timedelta(minutes=15),
+}
+
+
+def _add_month(dt: datetime) -> datetime:
+    year = dt.year + (1 if dt.month == 12 else 0)
+    month = 1 if dt.month == 12 else dt.month + 1
+    last_day = (dt.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    return dt.replace(year=year, month=month, day=min(dt.day, last_day.day))
+
+
+def _candle_period(tf: str, opened_at: datetime) -> timedelta:
+    """Durée d'une bougie ouverte à ``opened_at`` (mois calendaire pour M)."""
+    if tf == "M":
+        return _add_month(opened_at) - opened_at
+    return _TF_PERIODS.get(tf, timedelta(days=1))
+
+
+def _fx_closed_seconds(start: datetime, end: datetime) -> float:
+    """Secondes de fermeture FX (vendredi 17:00 NY → dimanche 17:00 NY).
+
+    La fenêtre est construite en heure de New York : les changements d'heure
+    sont donc pris en compte par ZoneInfo, sans dépendance de calendrier.
+    """
+    if end <= start:
+        return 0.0
+    start_ny = start.astimezone(NY_TZ)
+    end_ny = end.astimezone(NY_TZ)
+    day = start_ny.date() - timedelta(days=(start_ny.weekday() + 1) % 7)
+    total = 0.0
+    while day <= end_ny.date():
+        close = datetime(day.year, day.month, day.day, 17, 0, tzinfo=NY_TZ)
+        lo = max(start, close - timedelta(days=2))
+        hi = min(end, close)
+        if hi > lo:
+            total += (hi - lo).total_seconds()
+        day += timedelta(days=7)
+    return total
+
+
+def _candle_delay_seconds(last_open: datetime, tf: str, now: datetime) -> float:
+    """Retard, en secondes de marché, depuis la fin de la dernière bougie close.
+
+    Le ``time`` OANDA est le début de la bougie : l'âge utile se mesure depuis
+    la fin, en retirant la fermeture hebdomadaire.
+    """
+    candle_end = last_open + _candle_period(tf, last_open)
+    if now <= candle_end:
+        return 0.0
+    return max(0.0, (now - candle_end).total_seconds() - _fx_closed_seconds(candle_end, now))
+
+
+def _candle_close_after(opened_at: datetime, tf: str, periods: int = 2) -> datetime:
+    """Clôture de la n-ième bougie qui suit ``opened_at`` (mois calendaire pour M)."""
+    if tf == "M":
+        dt = opened_at
+        for _ in range(max(1, periods)):
+            dt = _add_month(dt)
+        return dt
+    return opened_at + _TF_PERIODS.get(tf, timedelta(days=1)) * max(1, periods)
+
+
+def _series_valid_until(df: pd.DataFrame, granularity: str) -> Optional[datetime]:
+    """Instant au-delà duquel la série ne contient plus la dernière bougie close.
+
+    Une série dont la dernière bougie a ouvert à ``T`` reste complète jusqu'à la
+    clôture de la bougie suivante (``T + 2 périodes``) ; après, une bougie a
+    clôturé sans être dans le cache.
+    """
+    if df is None or df.empty:
+        return None
+    try:
+        last_open = df.index[-1].to_pydatetime()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return _candle_close_after(last_open, granularity, 2)
+
+
+def _candle_stale_reason(
+    instrument: str, tf: str, last_open: datetime, now: datetime,
+    market_closed: bool = False,
+) -> Optional[str]:
+    """D006 : la dernière bougie close accuse plus d'une période de retard.
+
+    Le retard est mesuré depuis la **fin** de la bougie, fermeture hebdomadaire
+    retirée. Tolérance : ``candle_delay_periods`` par défaut, ×3 pour les
+    indices/or sur H1/H4/D (pauses intrajournalières non modélisées), et
+    ``closed_market_delay_periods`` quand OANDA déclare l'instrument fermé —
+    une fermeture normale ne doit pas déclencher D006, une vraie panne si.
+    """
+    period = _candle_period(tf, last_open).total_seconds()
+    # W et M gardent la tolérance standard : 21 jours de retard en hebdo serait absurde.
+    wide = _is_index_class(instrument) and tf not in ("W", "M")
+    if market_closed and tf not in ("W", "M"):
+        factor = CFG.ops.closed_market_delay_periods
+    else:
+        factor = (
+            CFG.ops.index_candle_delay_periods if wide
+            else CFG.ops.candle_delay_periods
+        )
+    delay = _candle_delay_seconds(last_open, tf, now)
+    if period > 0 and delay > period * factor:
+        return "D006: bougie %s en retard (%.1f h > %.1f h)" % (
+            tf, delay / 3600.0, period * factor / 3600.0,
+        )
+    return None
+
+
+def _is_index_class(instrument: str) -> bool:
+    """Indices et or : mêmes tolérances, faute de calendrier intrajournalier."""
+    return instrument in INDICES or instrument == "XAU_USD"
+
+
+def _price_age_limit(instrument: str, now: datetime) -> float:
+    """Âge maximal du prix ; infini hors marché (une cotation ancienne y est normale)."""
+    if not is_fx_market_open(now):
+        return float("inf")
+    limit = CFG.ops.price_max_age_sec
+    if _is_index_class(instrument):
+        # pas de calendrier intrajournalier : tolérance élargie, comme pour les bougies
+        limit *= max(1.0, CFG.ops.index_candle_delay_periods)
+    return limit
+
+
+def _validate_pricing_payload(
+    data: Any, instrument: str, now: Optional[datetime] = None,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Valide une réponse /pricing : ``(mid, motif)``.
+
+    ``mid is None`` ⇒ prix rejeté (instrument étranger, bid/ask incohérent).
+    ``mid`` valide avec motif ⇒ prix conservé mais paire dégradée
+    (non traitable, horodatage trop ancien).
+    """
+    if not isinstance(data, dict):
+        return None, "D009: réponse de prix invalide"
+    prices = data.get("prices")
+    if not isinstance(prices, list) or not prices:
+        return None, "D009: réponse de prix vide"
+    first = prices[0]
+    if not isinstance(first, dict):
+        return None, "D009: réponse de prix invalide"
+    declared = first.get("instrument")
+    if declared is not None and declared != instrument:
+        return None, "D009: prix d'un autre instrument (%s)" % declared
+    mid = _parse_pricing_response(data)
+    if mid is None:
+        return None, "D009: prix incohérent (bid/ask)"
+    if first.get("tradeable") is False:
+        # D010 : le marché est fermé (OANDA le dit) ; ce n'est pas une donnée périmée.
+        return mid, "D010: marché fermé (prix non traitable)"
+    stamp = first.get("time")
+    if isinstance(stamp, str) and stamp:
+        try:
+            parsed = pd.Timestamp(stamp)
+            if parsed.tzinfo is None:
+                parsed = parsed.tz_localize("UTC")
+            reference = pd.Timestamp(now if now is not None else datetime.now(UTC))
+            age = (reference - parsed).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return mid, "D008: horodatage du prix illisible"
+        limit = _price_age_limit(instrument, reference)
+        if age > limit:
+            return mid, "D008: prix trop ancien (%.0f s > %.0f s)" % (age, limit)
+    return mid, None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -850,14 +1116,36 @@ def _dmi(
     return _safe_float(pdi.iloc[-1]), _safe_float(mdi.iloc[-1])
 
 
+_ATR_COLUMNS: Final[Tuple[str, ...]] = ("ATR Daily", "ATR H4", "ATR H1", "ATR 15m")
+
+
 def _fmt_atr(val: Optional[float]) -> Optional[float]:
+    """ATR arrondi.
+
+    Seuils inchangés au-dessus de 1. En dessous, **4 chiffres significatifs** :
+    l'ancien arrondi à 4 décimales détruisait les ATR intraday (0,00016027 ->
+    0,0002, soit 25 % d'erreur).
+    """
     if val is None or val <= 0:
         return None
     if val >= 10:
         return round(val, 2)
     if val >= 1:
         return round(val, 3)
-    return round(val, 4)
+    exponent = math.floor(math.log10(val))
+    decimals = max(0, 3 - exponent)  # 4 chiffres significatifs
+    return round(val, decimals)
+
+
+def _fmt_atr_text(val: Any) -> str:
+    """Texte décimal d'un ATR déjà arrondi — jamais de notation scientifique."""
+    number = _safe_float(val)
+    if number is None:
+        return "—"
+    if number == 0:
+        return "0"
+    text = f"{number:.10f}".rstrip("0").rstrip(".")
+    return text if text else "0"
 
 
 def _fmt_display_num(val: Any) -> str:
@@ -922,8 +1210,7 @@ def _find_strict_peaks(
         return []
     if np.isnan(arr).any():
         arr = np.nan_to_num(arr, nan=-np.inf)
-    if _HAS_SCIPY:
-        return _find_extrema_scipy(arr, wing, min_idx, prominence, invert=False)
+    # P1-1 : une seule definition, quelle que soit la presence de scipy.
     return _find_extrema_fallback(arr, wing, min_idx, prominence, invert=False)
 
 
@@ -936,8 +1223,6 @@ def _find_strict_troughs(
         return []
     if np.isnan(arr).any():
         arr = np.nan_to_num(arr, nan=np.inf)
-    if _HAS_SCIPY:
-        return _find_extrema_scipy(arr, wing, min_idx, prominence, invert=True)
     return _find_extrema_fallback(arr, wing, min_idx, prominence, invert=True)
 
 
@@ -1036,9 +1321,7 @@ def compute_indicator_bundle(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class _TokenBucket:
-    __slots__ = (
-        "_capacity", "_refill_rate", "_tokens", "_last", "_lock", "_cooldown_until",
-    )
+    __slots__ = ("_capacity", "_refill_rate", "_tokens", "_last", "_lock")
 
     def __init__(self, capacity: int, refill_rate: float) -> None:
         self._capacity = float(capacity)
@@ -1046,13 +1329,10 @@ class _TokenBucket:
         self._tokens = float(capacity)
         self._last = time.monotonic()
         self._lock = threading.Lock()
-        self._cooldown_until = 0.0
 
     def try_acquire(self) -> bool:
         with self._lock:
             now = time.monotonic()
-            if now < self._cooldown_until:
-                return False
             elapsed = now - self._last
             self._tokens = min(self._capacity, self._tokens + elapsed * self._refill_rate)
             self._last = now
@@ -1064,13 +1344,6 @@ class _TokenBucket:
     def refund(self) -> None:
         with self._lock:
             self._tokens = min(self._capacity, self._tokens + 1.0)
-
-    def trigger_cooldown(self, seconds: float) -> None:
-        with self._lock:
-            self._cooldown_until = max(
-                self._cooldown_until, time.monotonic() + max(0.0, seconds),
-            )
-            self._tokens = 0.0
 
 
 class _GlobalRateLimiter:
@@ -1096,7 +1369,7 @@ class _GlobalRateLimiter:
                 self._buckets[instrument] = bucket
             return bucket
 
-    def acquire(self, instrument: str) -> bool:
+    def _try_acquire_dual(self, instrument: str) -> bool:
         inst_bucket = self._get_or_create_bucket(instrument)
         with self._lock:
             global_bucket = self._buckets[self._GLOBAL_KEY]
@@ -1107,12 +1380,28 @@ class _GlobalRateLimiter:
             return False
         return True
 
-    def trigger_cooldown(self, instrument: str, seconds: float) -> None:
-        bucket = self._get_or_create_bucket(instrument)
-        with self._lock:
-            global_bucket = self._buckets[self._GLOBAL_KEY]
-        bucket.trigger_cooldown(seconds)
-        global_bucket.trigger_cooldown(min(seconds, 10.0))
+    def acquire(
+        self,
+        instrument: str,
+        deadline: Optional[float] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """Attend un jeton au lieu d'abandonner la requête (P0-1).
+
+        ``deadline`` (``time.monotonic()``) borne l'attente et ``stop_event``
+        l'interrompt. ``None`` = pas d'échéance (appel direct, harnais, tests).
+        """
+        if self._try_acquire_dual(instrument):
+            return True
+        poll = max(0.005, CFG.http.rate_limit_poll_sec)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+            if self._try_acquire_dual(instrument):
+                return True
 
 
 _RATE_LIMITER_INSTANCE: Optional[_GlobalRateLimiter] = None
@@ -1179,6 +1468,9 @@ class SessionRegistry:
             status_forcelist=[500, 502, 503, 504],
             allowed_methods=["GET"],
             raise_on_status=False,
+            # P0-3 : urllib3 ne doit jamais réessayer un 429 de sa propre
+            # initiative ; l'application est seule responsable de ce cas.
+            respect_retry_after_header=False,
         )
         adapter = HTTPAdapter(max_retries=retry, pool_maxsize=CFG.http.pool_maxsize)
         session.mount("https://", adapter)
@@ -1213,6 +1505,11 @@ if _STREAMLIT_AVAILABLE:
     )(_st_session_registry_factory)
 else:
     _st_session_registry = None
+
+
+def _new_session_registry() -> SessionRegistry:
+    """Registre de sessions d'un run : jamais partage, ferme en fin de run (lot 6)."""
+    return SessionRegistry()
 
 
 def _get_session_registry() -> SessionRegistry:
@@ -1309,6 +1606,7 @@ class CandleCache:
         df = _defensive_copy(entry[1])
         return FetchResult(
             df=df, is_stale=True, fetched_at=entry[0],
+            error_code=IncidentCode.CACHE_STALE_HIT,
         )
 
     def get_candles(
@@ -1317,14 +1615,19 @@ class CandleCache:
         ttl: int,
         fetch_fn: Callable[[], FetchResult],
         leader_budget_sec: float,
+        stop_event: Optional[threading.Event] = None,
     ) -> FetchResult:
         now = datetime.now(UTC)
         with self._lock:
             self._cleanup_orphan_handoffs()
             entry = self._data.get(key)
             if entry is not None and (now - entry[0]).total_seconds() < ttl:
-                self._touch(key)
-                return self._build_fresh_result(entry)
+                # P1-7 : le TTL ne suffit pas ; la série doit encore couvrir la
+                # dernière bougie close.
+                valid_until = _series_valid_until(entry[1], key[3])
+                if valid_until is None or now < valid_until:
+                    self._touch(key)
+                    return self._build_fresh_result(entry)
 
             inflight_event = self._inflight.get(key)
             if inflight_event is not None:
@@ -1336,7 +1639,9 @@ class CandleCache:
                 start_my_fetch = True
 
         if not start_my_fetch:
-            return self._wait_for_leader(key, wait_for_event, ttl, leader_budget_sec)
+            return self._wait_for_leader(
+                key, wait_for_event, ttl, leader_budget_sec, stop_event,
+            )
 
         return self._do_fetch_as_leader(key, ttl, now, fetch_fn, wait_for_event)
 
@@ -1346,13 +1651,26 @@ class CandleCache:
         event: threading.Event,
         ttl: int,
         leader_budget_sec: float,
+        stop_event: Optional[threading.Event] = None,
     ) -> FetchResult:
-        completed = event.wait(timeout=leader_budget_sec)
+        completed = False
+        end = time.monotonic() + max(0.0, leader_budget_sec)
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            if event.wait(timeout=min(CFG.http.rate_limit_poll_sec, left)):
+                completed = True
+                break
+            if stop_event is not None and stop_event.is_set():
+                break
         if not completed:
             _log_incident(
                 IncidentCode.CACHE_LEADER_FAILED, "leader timeout",
                 key=str(key[2:]),
             )
+        handoff_error: Optional[str] = None
+        handoff_code: Optional[IncidentCode] = None
         with self._lock:
             handoff_entry = self._inflight_results.get(key, None)
             if handoff_entry is not None:
@@ -1363,10 +1681,16 @@ class CandleCache:
                         is_stale=handoff.is_stale,
                         fetched_at=handoff.fetched_at,
                     )
+                handoff_error = handoff.error
+                handoff_code = handoff.error_code
             entry = self._data.get(key)
             if entry is not None:
-                self._touch(key)
-                return self._build_fresh_result(entry)
+                # P1-8 : une entrée qui ne couvre plus la dernière bougie close
+                # n'est jamais rendue comme fraîche à un suiveur.
+                valid_until = _series_valid_until(entry[1], key[3])
+                if valid_until is None or datetime.now(UTC) < valid_until:
+                    self._touch(key)
+                    return self._build_fresh_result(entry)
             stale = self._stale.get(key)
             if stale is not None:
                 age = (datetime.now(UTC) - stale[0]).total_seconds()
@@ -1376,7 +1700,12 @@ class CandleCache:
                         key=str(key[2:]), age_sec=int(age),
                     )
                     return self._build_stale_result(stale)
-        return FetchResult(df=pd.DataFrame(), is_stale=False)
+        if handoff_code is None:
+            handoff_code = _reason_code(handoff_error) or IncidentCode.EXECUTOR_TIMEOUT
+        return FetchResult(
+            df=pd.DataFrame(), is_stale=False,
+            error=handoff_error, error_code=handoff_code,
+        )
 
     def _do_fetch_as_leader(
         self,
@@ -1396,7 +1725,11 @@ class CandleCache:
                     key=str(key[2:]), err=type(exc).__name__, level=logging.ERROR,
                     exc_info=True,
                 )
-                result = FetchResult(df=pd.DataFrame(), is_stale=False)
+                result = FetchResult(
+                    df=pd.DataFrame(), is_stale=False,
+                    error="E999: echec du leader de cache",
+                    error_code=IncidentCode.CACHE_LEADER_FAILED,
+                )
 
             if not result.df.empty:
                 ts = result.fetched_at or datetime.now(UTC)
@@ -1434,9 +1767,14 @@ class CandleCache:
                         return stale_result
                 self._inflight_results[key] = (
                     datetime.now(UTC),
-                    FetchResult(df=pd.DataFrame(), is_stale=False),
+                    FetchResult(
+                        df=pd.DataFrame(), is_stale=False, error=result.error,
+                    ),
                 )
-            return FetchResult(df=pd.DataFrame(), is_stale=False)
+            return FetchResult(
+                df=pd.DataFrame(), is_stale=False,
+                error=result.error, error_code=result.error_code,
+            )
         finally:
             with self._lock:
                 self._inflight.pop(key, None)
@@ -1528,6 +1866,20 @@ else:
     _st_candle_cache = None
 
 
+def _context_limiter(ctx: Optional[RunContext]) -> _GlobalRateLimiter:
+    """Limiteur du run (resolu hors worker) ou singleton de processus."""
+    if ctx is not None and ctx.limiter is not None:
+        return ctx.limiter
+    return _get_rate_limiter()
+
+
+def _context_cache(ctx: Optional[RunContext]) -> CandleCache:
+    """Cache de bougies du run (resolu hors worker) ou singleton de processus."""
+    if ctx is not None and ctx.cache is not None:
+        return ctx.cache
+    return _get_candle_cache()
+
+
 def _get_candle_cache() -> CandleCache:
     global _CANDLE_CACHE_INSTANCE
     if (
@@ -1560,18 +1912,16 @@ class _RunController:
         self._current_drained: Optional[threading.Event] = None
 
     def start_new_run(self) -> threading.Event:
+        """Chaque run possède son propre stop_event (N-2).
+
+        Un nouveau scan n'annule plus celui qui tourne : hors interface
+        (processus long, harnais) deux analyses simultanées doivent cohabiter.
+        """
+        ev = threading.Event()
         with self._lock:
-            prev_stop = self._current_stop
-            prev_drained = self._current_drained
-        if prev_stop is not None:
-            prev_stop.set()
-            if prev_drained is not None:
-                prev_drained.wait(timeout=CFG.ops.prior_run_drain_timeout_sec)
-        with self._lock:
-            ev = threading.Event()
             self._current_stop = ev
             self._current_drained = threading.Event()
-            return ev
+        return ev
 
     def finish_run(self, ev: threading.Event) -> None:
         with self._lock:
@@ -1597,7 +1947,7 @@ def _get_run_controller() -> _RunController:
     if _STREAMLIT_AVAILABLE and _is_streamlit_runtime():
         try:
             ctrl = st.session_state.get(_RUN_CONTROLLER_SESSION_KEY)
-            if not isinstance(ctrl, _RunController):
+            if ctrl is None:
                 ctrl = _RunController()
                 st.session_state[_RUN_CONTROLLER_SESSION_KEY] = ctrl
             return ctrl
@@ -1828,38 +2178,103 @@ def _parse_oanda_json(
     return rows, errors
 
 
-def _handle_oanda_status(
-    status: int, headers: Mapping[str, str],
-    instrument: str, granularity: str,
-) -> bool:
-    if status == 200:
-        return True
-    if status == 429:
-        retry_after = 5
-        try:
-            ra_str = headers.get("Retry-After", "5")
-            retry_after = int(ra_str) if ra_str else 5
-        except (ValueError, TypeError):
-            retry_after = 5
-        cooldown = min(retry_after, CFG.http.rate_limit_429_cooldown_sec)
-        _get_rate_limiter().trigger_cooldown(instrument, cooldown)
-        _log_incident(
-            IncidentCode.HTTP_RATELIMIT, "OANDA 429",
-            instrument=instrument, granularity=granularity, retry_after_sec=retry_after,
+def _parse_retry_after(headers: Mapping[str, str], default: float = 5.0) -> float:
+    """Retry-After en secondes ; une date HTTP retombe sur ``default``."""
+    try:
+        raw = headers.get("Retry-After")
+    except AttributeError:
+        return default
+    if raw is None:
+        return default
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sleep_interruptible(seconds: float, stop_event: Optional[threading.Event]) -> bool:
+    """Attente bornée et annulable ; rend False si ``stop_event`` est armé."""
+    end = time.monotonic() + max(0.0, seconds)
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        left = end - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(left, max(0.005, CFG.http.rate_limit_poll_sec)))
+
+
+def _request_with_limits(
+    url: str,
+    headers: Mapping[str, str],
+    params: Mapping[str, Any],
+    registry: SessionRegistry,
+    instrument: str,
+    granularity: str,
+    ctx: RunContext,
+) -> Tuple[Optional[requests.Response], Optional[str]]:
+    """Acquiert un jeton, envoie la requête, et gère seul les 429 (P0-1/2/3).
+
+    Un 429 est réessayé au plus ``retry_429_max_attempts`` fois, après
+    ``Retry-After`` plafonné à ``retry_429_max_wait_sec`` et toujours borné par
+    l'échéance du run. Aucun refroidissement global : une seule réponse 429 ne
+    fait plus échouer les autres paires.
+    """
+    attempt = 0
+    while True:
+        if ctx.cancelled():
+            return None, "E051: run annulé"
+        if ctx.remaining() <= 0:
+            return None, "E050: budget de run épuisé"
+        if not _context_limiter(ctx).acquire(instrument, ctx.deadline, ctx.stop_event):
+            if ctx.cancelled():
+                return None, "E051: run annulé pendant l'attente d'un jeton"
+            return None, "E050: budget de run épuisé pendant l'attente d'un jeton"
+        timeout = min(CFG.http.timeout_sec, max(0.5, ctx.remaining()))
+        response, error = _execute_oanda_request(
+            url, headers, params, registry, instrument, granularity, timeout,
         )
-        return False
-    if status in (401, 403):
+        if response is None:
+            return None, error
+        status = response.status_code
+        if status == 200:
+            return response, None
+        if status == 429:
+            attempt += 1
+            if attempt >= CFG.http.retry_429_max_attempts:
+                _log_incident(
+                    IncidentCode.HTTP_RATELIMIT, "OANDA 429 persistant",
+                    instrument=instrument, granularity=granularity,
+                    attempts=attempt,
+                )
+                return None, f"E003: 429 persistant après {attempt} essais"
+            delay = min(
+                _parse_retry_after(response.headers),
+                CFG.http.retry_429_max_wait_sec,
+            )
+            delay = min(delay, max(0.0, ctx.remaining() - 0.05))
+            if delay <= 0.0:
+                return None, "E003: 429 sans budget d'attente restant"
+            _log_incident(
+                IncidentCode.HTTP_RATELIMIT, "OANDA 429, nouvel essai",
+                instrument=instrument, granularity=granularity,
+                attempt=attempt, wait_sec=round(delay, 3),
+            )
+            if not _sleep_interruptible(delay, ctx.stop_event):
+                return None, "E051: run annulé pendant l'attente 429"
+            continue
+        if status in (401, 403):
+            _log_incident(
+                IncidentCode.HTTP_AUTH, "OANDA auth failure",
+                instrument=instrument, granularity=granularity,
+                status=status, level=logging.ERROR,
+            )
+            return None, f"E004: authentification refusée ({status})"
         _log_incident(
-            IncidentCode.HTTP_AUTH, "OANDA auth failure",
-            instrument=instrument, granularity=granularity,
-            status=status, level=logging.ERROR,
+            IncidentCode.HTTP_ERROR, "OANDA non-200",
+            instrument=instrument, granularity=granularity, status=status,
         )
-        return False
-    _log_incident(
-        IncidentCode.HTTP_ERROR, "OANDA non-200",
-        instrument=instrument, granularity=granularity, status=status,
-    )
-    return False
+        return None, f"E002: HTTP {status}"
 
 
 def _execute_oanda_request(
@@ -1869,23 +2284,25 @@ def _execute_oanda_request(
     registry: SessionRegistry,
     instrument: str,
     granularity: str,
-) -> Optional[requests.Response]:
+    timeout_sec: float,
+) -> Tuple[Optional[requests.Response], Optional[str]]:
     try:
         session = registry.get_for_thread()
     except RuntimeError:
-        return None
+        return None, "E052: registre de sessions fermé"
     try:
         return session.get(url, headers=headers, params=params,
-                           timeout=CFG.http.timeout_sec)
+                           timeout=timeout_sec), None
     except requests.exceptions.Timeout:
         _log_incident(IncidentCode.HTTP_TIMEOUT, "OANDA timeout",
-                      instrument=instrument, granularity=granularity)
-        return None
+                      instrument=instrument, granularity=granularity,
+                      timeout_sec=round(timeout_sec, 3))
+        return None, "E001: délai d'attente dépassé"
     except requests.exceptions.RequestException as e:
         _log_incident(IncidentCode.HTTP_ERROR, "OANDA request exception",
                       instrument=instrument, granularity=granularity,
                       err=type(e).__name__)
-        return None
+        return None, f"E002: erreur réseau ({type(e).__name__})"
 
 
 def _fetch_candles_raw(
@@ -1897,13 +2314,9 @@ def _fetch_candles_raw(
     registry: SessionRegistry,
     include_incomplete: bool = False,
     to_iso: Optional[str] = None,
+    ctx: Optional[RunContext] = None,
 ) -> FetchResult:
-    if not _get_rate_limiter().acquire(instrument):
-        _log_incident(
-            IncidentCode.HTTP_RATELIMIT, "rate-limited locally",
-            instrument=instrument, granularity=granularity, level=logging.INFO,
-        )
-        return FetchResult(df=pd.DataFrame())
+    ctx = ctx if ctx is not None else _new_context()
 
     url = f"{OANDA_API_URL}/v3/accounts/{account_id}/instruments/{instrument}/candles"
     headers = {"Authorization": f"Bearer {access_token.reveal()}"}
@@ -1913,31 +2326,40 @@ def _fetch_candles_raw(
     if to_iso is not None:
         params["to"] = to_iso
 
-    r = _execute_oanda_request(url, headers, params, registry, instrument, granularity)
+    r, error = _request_with_limits(
+        url, headers, params, registry, instrument, granularity, ctx,
+    )
     if r is None:
-        return FetchResult(df=pd.DataFrame())
-    if not _handle_oanda_status(r.status_code, r.headers, instrument, granularity):
-        return FetchResult(df=pd.DataFrame())
+        return FetchResult(df=pd.DataFrame(), error=error, error_code=_reason_code(error))
 
     try:
         raw_json = r.json()
     except ValueError:
         _log_incident(IncidentCode.JSON_INVALID, "OANDA invalid JSON",
                       instrument=instrument, granularity=granularity)
-        return FetchResult(df=pd.DataFrame())
+        return FetchResult(
+            df=pd.DataFrame(), error="E010: JSON invalide",
+            error_code=IncidentCode.JSON_INVALID,
+        )
 
     rows, dropped = _parse_oanda_json(
         raw_json, instrument, granularity, include_incomplete,
     )
     if not rows:
-        return FetchResult(df=pd.DataFrame())
+        return FetchResult(
+            df=pd.DataFrame(), error="E020: aucune bougie exploitable",
+            error_code=IncidentCode.DATA_INSUFFICIENT,
+        )
 
     df = pd.DataFrame(rows)
     n_before = len(df)
     df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce")
     df = df.dropna(subset=["date"])
     if df.empty:
-        return FetchResult(df=pd.DataFrame())
+        return FetchResult(
+            df=pd.DataFrame(), error="E022: horodatages invalides",
+            error_code=IncidentCode.DATA_VALIDATION,
+        )
     df = df.set_index("date").sort_index()
 
     if df.index.has_duplicates:
@@ -1945,7 +2367,10 @@ def _fetch_candles_raw(
     dropped += n_before - len(df)
 
     if not _validate_dataframe_schema(df, instrument, granularity):
-        return FetchResult(df=pd.DataFrame())
+        return FetchResult(
+            df=pd.DataFrame(), error="E022: schéma de bougies invalide",
+            error_code=IncidentCode.DATA_VALIDATION,
+        )
 
     df.attrs["instrument"] = instrument
     df.attrs["granularity"] = granularity
@@ -1982,6 +2407,9 @@ def _parse_pricing_response(data: Any) -> Optional[float]:
         ask = _safe_float(a0.get("price"))
         if bid is None or ask is None or bid <= 0 or ask <= 0:
             return None
+        if bid >= ask:
+            # P0-6 : une cotation inversée (bid >= ask) est incohérente.
+            return None
         mid = (bid + ask) / 2.0
         if math.isnan(mid) or math.isinf(mid) or mid <= 0:
             return None
@@ -1996,35 +2424,33 @@ def fetch_pricing_mid(
     account_hash: AccountHash,
     access_token: SecretToken,
     registry: SessionRegistry,
+    ctx: Optional[RunContext] = None,
+    notes: Optional[Dict[str, str]] = None,
 ) -> Optional[float]:
     key: PricingKey = (_OANDA_ENV, account_hash, instrument)
+    ctx = ctx if ctx is not None else _new_context()
 
     def _fetch() -> Optional[float]:
-        if not _get_rate_limiter().acquire(instrument):
-            return None
         url = f"{OANDA_API_URL}/v3/accounts/{account_id}/pricing"
         headers = {"Authorization": f"Bearer {access_token.reveal()}"}
         params = {"instruments": instrument}
-        try:
-            session = registry.get_for_thread()
-            r = session.get(url, headers=headers, params=params,
-                            timeout=CFG.http.timeout_sec)
-        except (requests.exceptions.RequestException, RuntimeError) as e:
+        r, error = _request_with_limits(
+            url, headers, params, registry, instrument, "pricing", ctx,
+        )
+        if r is None:
             _log_incident(IncidentCode.PRICING_UNAVAILABLE, "pricing fetch failed",
-                          instrument=instrument, err=type(e).__name__)
-            return None
-        if r.status_code != 200:
-            _log_incident(IncidentCode.PRICING_UNAVAILABLE, "pricing non-200",
-                          instrument=instrument, status=r.status_code,
-                          level=logging.INFO)
+                          instrument=instrument, reason=error or "inconnu")
             return None
         try:
             data = r.json()
         except ValueError:
             return None
-        return _parse_pricing_response(data)
+        mid, code = _validate_pricing_payload(data, instrument)
+        if notes is not None and code is not None:
+            notes["spot"] = code
+        return mid
 
-    return _get_candle_cache().get_pricing(key, _fetch)
+    return _context_cache(ctx).get_pricing(key, _fetch)
 
 
 def fetch_cached(
@@ -2036,6 +2462,7 @@ def fetch_cached(
     access_token: SecretToken,
     registry: SessionRegistry,
     to_iso: Optional[str] = None,
+    ctx: Optional[RunContext] = None,
 ) -> FetchResult:
     key: CacheKey = (
         _OANDA_ENV, account_hash, instrument, granularity, count,
@@ -2043,14 +2470,17 @@ def fetch_cached(
     )
     ttl = _CACHE_TTL.get(granularity, CFG.cache.ttl_default)
     leader_budget = CFG.http.timeout_sec * (CFG.http.retry_total + 1) * 1.5 + 5.0
-    return _get_candle_cache().get_candles(
+    if ctx is not None:
+        leader_budget = max(0.05, min(leader_budget, ctx.remaining()))
+    return _context_cache(ctx).get_candles(
         key,
         ttl,
         lambda: _fetch_candles_raw(
             instrument, granularity, count, account_id, access_token, registry,
-            include_incomplete=False, to_iso=to_iso,
+            include_incomplete=False, to_iso=to_iso, ctx=ctx,
         ),
         leader_budget_sec=leader_budget,
+        stop_event=ctx.stop_event if ctx is not None else None,
     )
 
 
@@ -2061,13 +2491,15 @@ def fetch_live_open(
     account_hash: AccountHash,
     access_token: SecretToken,
     registry: SessionRegistry,
+    ctx: Optional[RunContext] = None,
 ) -> Optional[float]:
     key: LiveOpenKey = (_OANDA_ENV, account_hash, instrument, granularity)
+    ctx = ctx if ctx is not None else _new_context()
 
     def _fetch() -> Optional[float]:
         result = _fetch_candles_raw(
             instrument, granularity, 1, account_id, access_token, registry,
-            include_incomplete=True,
+            include_incomplete=True, ctx=ctx,
         )
         if result.df.empty:
             return None
@@ -2081,7 +2513,7 @@ def fetch_live_open(
         except (IndexError, ValueError, TypeError, KeyError):
             return None
 
-    return _get_candle_cache().get_live_open(key, _fetch)
+    return _context_cache(ctx).get_live_open(key, _fetch)
 
 
 def _build_tf_specs() -> Dict[str, Tuple[str, int, int]]:
@@ -2104,20 +2536,21 @@ def _fetch_one_tf(
     access_token: SecretToken,
     registry: SessionRegistry,
     snapshot_to_iso: Optional[str],
-) -> Tuple[Optional[FetchResult], Optional[str]]:
+    ctx: Optional[RunContext] = None,
+) -> Tuple[Optional[FetchResult], Optional[str], Optional[IncidentCode]]:
     gran, count, min_bars = spec
     result = fetch_cached(
         instrument, gran, count, account_id, account_hash, access_token, registry,
-        to_iso=snapshot_to_iso,
+        to_iso=snapshot_to_iso, ctx=ctx,
     )
     if result.df.empty:
-        return None, f"Fetch failed on {tf}"
+        return None, result.error or f"E020: aucune donnée sur {tf}", result.error_code
     if len(result.df) < min_bars:
         _log_incident(IncidentCode.DATA_INSUFFICIENT, "bars below minimum",
                       instrument=instrument, tf=tf,
                       bars=len(result.df), min_bars=min_bars)
-        return None, f"Insufficient bars on {tf} ({len(result.df)} < {min_bars})"
-    return result, None
+        return None, f"E021: bougies insuffisantes sur {tf} ({len(result.df)} < {min_bars})", IncidentCode.DATA_INSUFFICIENT
+    return result, None, None
 
 
 def fetch_all_data(
@@ -2128,28 +2561,33 @@ def fetch_all_data(
     registry: SessionRegistry,
     stop_event: threading.Event,
     snapshot_to_iso: Optional[str],
+    ctx: Optional[RunContext] = None,
 ) -> Dict[str, Any]:
+    ctx = ctx if ctx is not None else _new_context(stop_event)
     specs = _build_tf_specs()
     cache: Dict[str, Any] = {
         "_snapshot_per_tf": {},
         "_stale_tfs": [],
         "is_incomplete": False,
         "error_reason": None,
+        "error_code": None,
     }
 
     for tf, spec in specs.items():
-        if stop_event.is_set():
+        if ctx.cancelled():
             cache["is_incomplete"] = True
-            cache["error_reason"] = "Stop requested"
+            cache["error_reason"] = "E051: run annulé"
+            cache["error_code"] = IncidentCode.EXECUTOR_CANCEL
             return cache
 
-        result, err = _fetch_one_tf(
+        result, err, err_code = _fetch_one_tf(
             instrument, tf, spec, account_id, account_hash, access_token,
-            registry, snapshot_to_iso,
+            registry, snapshot_to_iso, ctx,
         )
         if result is None:
             cache["is_incomplete"] = True
             cache["error_reason"] = err
+            cache["error_code"] = err_code
             return cache
 
         cache[tf] = result.df
@@ -2157,17 +2595,27 @@ def fetch_all_data(
         if result.is_stale:
             cache["_stale_tfs"].append(tf)
 
-    if stop_event.is_set():
+    if ctx.cancelled():
         cache["is_incomplete"] = True
-        cache["error_reason"] = "Stop requested"
+        cache["error_reason"] = "E051: run annulé"
+        cache["error_code"] = IncidentCode.EXECUTOR_CANCEL
         return cache
 
+    snapshot_missing = False
     try:
         run_start = datetime.fromisoformat(
             snapshot_to_iso.replace("Z", "+00:00")
         )
     except (ValueError, AttributeError, TypeError):
         run_start = None
+        # C3 : sans snapshot de référence, la dérive n'est pas mesurable. On la
+        # considère comme dépassée (fail-safe) au lieu de désactiver le contrôle.
+        _log_incident(
+            IncidentCode.DATA_VALIDATION,
+            "snapshot_to_iso absent — drift control disabled",
+            instrument=instrument, level=logging.WARNING,
+        )
+        snapshot_missing = True
     fresh = [
         v for v in cache["_snapshot_per_tf"].values()
         if v is not None and (run_start is None or v >= run_start)
@@ -2176,17 +2624,19 @@ def fetch_all_data(
         (max(fresh) - min(fresh)).total_seconds() if len(fresh) >= 2 else 0.0
     )
     cache["_snapshot_drift_exceeded"] = (
-        cache["_snapshot_drift_sec"] > CFG.ops.snapshot_drift_max_sec
+        snapshot_missing
+        or cache["_snapshot_drift_sec"] > CFG.ops.snapshot_drift_max_sec
     )
 
     cache["_spot_mid"] = fetch_pricing_mid(
-        instrument, account_id, account_hash, access_token, registry,
+        instrument, account_id, account_hash, access_token, registry, ctx,
+        notes=cache.setdefault("_price_notes", {}),
     )
     cache["_week_open"] = fetch_live_open(
-        instrument, "W", account_id, account_hash, access_token, registry,
+        instrument, "W", account_id, account_hash, access_token, registry, ctx,
     )
     cache["_day_open"] = fetch_live_open(
-        instrument, "D", account_id, account_hash, access_token, registry,
+        instrument, "D", account_id, account_hash, access_token, registry, ctx,
     )
     return cache
 
@@ -2211,7 +2661,13 @@ class VoteRegistry:
     def register(self, uid: str, critical: bool = False) -> Callable:
         def decorator(fn: Callable) -> Callable:
             with self._lock:
-                if uid not in self._votes:
+                existing = self._votes.get(uid)
+                if existing is not None and existing.fn is not fn:
+                    raise ValueError(
+                        f"VoteRegistry: double register of uid={uid!r} "
+                        f"with different callable"
+                    )
+                if existing is None:
                     self._order.append(uid)
                 self._votes[uid] = VoteSpec(uid=uid, fn=fn, critical=critical)
             return fn
@@ -2393,6 +2849,10 @@ def _vote_prev_midpoint(
         return VoteSignal(name, Direction.RANGE, CFG.vote.weight_prev_midpoint,
                           0.0, False, "NaN OHLC")
     mid_j1 = (h_j1 + lo_j1) / 2.0
+    if c_j1 == mid_j1:
+        # P1-6 : clôture pile au milieu — pas de direction, pas de vote.
+        return VoteSignal(name, Direction.RANGE, CFG.vote.weight_prev_midpoint,
+                          0.0, False, "clôture == milieu")
     direction = Direction.BULLISH if c_j1 > mid_j1 else Direction.BEARISH
 
     if is_index or instrument == "XAU_USD":
@@ -2429,6 +2889,15 @@ def _vote_ema50_slope(_h, _lo, _c, ctx: Mapping[str, Any]) -> VoteSignal:
 # SECTION 15 — AGGREGATOR
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# P1-5 : poids nominal par vote, pour qu'un vote en erreur reste au denominateur.
+_VOTE_WEIGHT_BY_UID: Final[Mapping[str, float]] = {
+    "swing_structure": CFG.vote.weight_swing_structure,
+    "ema_stack": CFG.vote.weight_ema_stack,
+    "weekly_open": CFG.vote.weight_weekly_open,
+    "prev_midpoint": CFG.vote.weight_prev_midpoint,
+    "ema50_slope": CFG.vote.weight_ema50_slope,
+}
+
 _VOTE_NOMINAL_RELIABILITY: Final[Mapping[str, float]] = {
     "swing_structure": 0.9, "ema_stack": 0.75, "weekly_open": 0.9,
     "prev_midpoint": 0.8, "ema50_slope": 0.7,
@@ -2445,7 +2914,10 @@ def _aggregate_votes(
                      if v.fired and v.direction == Direction.BEARISH)
     fired_possible = sum(v.weight * v.reliability for v in votes if v.fired)
     possible_mass = sum(
-        v.weight * _VOTE_NOMINAL_RELIABILITY.get(
+        # un vote en erreur porte un poids nul : sa masse nominale doit rester
+        # au denominateur, sinon la force augmente quand un vote echoue.
+        (v.weight if v.weight > 0 else _VOTE_WEIGHT_BY_UID.get(v.name, 0.0))
+        * _VOTE_NOMINAL_RELIABILITY.get(
             v.name, _VOTE_NOMINAL_RELIABILITY_DEFAULT,
         )
         for v in votes
@@ -2576,7 +3048,11 @@ def _trend_macro_weekly(c: pd.Series, e50_series: pd.Series, atr_val: float,
     prev200 = _safe_float(s200.iloc[-2])
     if any(v is None for v in (cur50, ref200, prev50, prev200)):
         return TrendResult("Range", 40, atr_val)
-    cross = (prev50 <= prev200 < cur50) or (prev50 >= prev200 > cur50)
+    # P1-4 : le croisement est le changement de signe de EMA50 - SMA200 entre
+    # deux barres ; comparer prev200 a cur50 melangeait deux barres differentes.
+    cross = (prev50 <= prev200 and cur50 > ref200) or (
+        prev50 >= prev200 and cur50 < ref200
+    )
     if cur50 > ref200 + band:
         return TrendResult("Bullish", 90 if cross else 75, atr_val)
     if cur50 < ref200 - band:
@@ -2588,9 +3064,9 @@ def trend_macro(df: pd.DataFrame, tf: str, bundle: IndicatorBundle) -> TrendResu
     if tf == "M":
         min_bars = CFG.bars.min_bars_m
     else:
-        # _trend_macro_weekly exige CFG.ind.sma_macro (SMA200) ; en dessous de
-        # ce seuil la force W retombait silencieusement à "Range 40" (bug 8).
-        min_bars = max(CFG.bars.min_bars_w, CFG.ind.sma_macro)
+        # P1-20 : le croisement exige la SMA200 de la barre précédente, donc
+        # 201 bougies. À 200 la force W retombait silencieusement à "Range 40".
+        min_bars = max(CFG.bars.min_bars_w, CFG.ind.sma_macro + 1)
     if len(df) < min_bars or bundle.has_nan:
         return TrendResult("Range", 0, bundle.atr_val)
     band = bundle.atr_val * CFG.vote.macro_band_atr_ratio
@@ -2610,13 +3086,14 @@ def _trend_4h_score(
 ) -> int:
     score = 0
     close_last = _safe_float(c.iloc[-1])
+    # P1-6 : une égalité est neutre, elle ne compte pas comme baissière.
     if e50_cur != 0 and close_last is not None:
-        score += 1 if close_last > e50_cur else -1
+        score += 1 if close_last > e50_cur else (-1 if close_last < e50_cur else 0)
     pdi, mdi = _dmi(h, lo, c, CFG.ind.atr_period)
     if pdi is not None and mdi is not None:
-        score += 1 if pdi > mdi else -1
+        score += 1 if pdi > mdi else (-1 if pdi < mdi else 0)
     if current_day_open is not None:
-        score += 1 if cur > current_day_open else -1
+        score += 1 if cur > current_day_open else (-1 if cur < current_day_open else 0)
     return score
 
 
@@ -2644,6 +3121,11 @@ def trend_4h(
 def _intraday_volume_vote(
     df: pd.DataFrame, instrument: str,
 ) -> Tuple[Optional[bool], Optional[bool]]:
+    """Vote volume intraday.
+
+    La moyenne de référence est calculée sur les 20 dernières barres à
+    volume NON NUL (exclusion des zéros), hors bougie courante.
+    """
     if instrument in INDICES or instrument == "XAU_USD" or "Volume" not in df.columns:
         return None, None
     if len(df) < 2:
@@ -2680,7 +3162,8 @@ def _classify_intraday(
     def _atr_strength() -> int:
         if atr_val <= 0:
             return 60
-        return int(min(95, 40 + (abs(cur - zlema) / atr_val) * 25))
+        # P1-18 : une unanimite ne peut pas valoir moins qu'une majorite (55).
+        return int(min(95, max(56, 40 + (abs(cur - zlema) / atr_val) * 25)))
 
     if vb == max_votes:
         return TrendResult("Bullish", _atr_strength(), atr_val)
@@ -2737,9 +3220,11 @@ def trend_intraday(
     max_votes = 3
 
     bull_vol, bear_vol = _intraday_volume_vote(df, instrument)
-    if bull_vol is not None and bear_vol is not None:
-        votes_bull.append(bull_vol)
-        votes_bear.append(bear_vol)
+    if bull_vol or bear_vol:
+        # P1-3 D : le vote volume n'entre que s'il est decisif ; un vote neutre
+        # ne dilue plus la majorite (2/3 reste 2/3, au lieu de 2/4).
+        votes_bull.append(bool(bull_vol))
+        votes_bear.append(bool(bear_vol))
         max_votes = 4
 
     vb, vbr = sum(votes_bull), sum(votes_bear)
@@ -2902,18 +3387,28 @@ def _nc_contribution(
             return 1.0
         if trend == "Retracement Bull":
             return 0.25
+        if trend == "Bullish":
+            # P1-2 D : tendance franche < 70 alignee = poids faible, pas nul
+            return 0.25
         if is_strong_pure_bear:
             return -1.0
         if trend == "Retracement Bear":
+            return -0.25
+        if trend == "Bearish":
+            # P1-2 D : tendance franche < 70 opposee = poids faible, pas nul
             return -0.25
     else:
         if is_strong_pure_bear:
             return 1.0
         if trend == "Retracement Bear":
             return 0.25
+        if trend == "Bearish":
+            return 0.25
         if is_strong_pure_bull:
             return -1.0
         if trend == "Retracement Bull":
+            return -0.25
+        if trend == "Bullish":
             return -0.25
     return 0.0
 
@@ -2966,14 +3461,19 @@ def grade_hybrid(
 # SECTION 18 — PIPELINE ORCHESTRATOR
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _empty_pair_result(pair: str, reason: str) -> Dict[str, Any]:
+def _empty_pair_result(
+    pair: str, reason: str, error_code: Optional[IncidentCode] = None,
+) -> Dict[str, Any]:
     return {
         "Paire": pair.replace("_", "/"),
         "M": None, "W": None, "D": None,
         "4H": None, "1H": None, "15m": None,
-        "MTF": "Range",
-        "MTF_direction": "Range",
-        "MTF_pct": 0,
+        "MTF": None,
+        "MTF_direction": None,
+        "MTF_pct": None,
+        "Quality": None,
+        "Tradable": False,
+        "Tradable_reason": reason,
         "_mtf_score": 0.0,
         "_mtf_dir": "Range",
         "_active_tfs": 0,
@@ -2989,6 +3489,7 @@ def _empty_pair_result(pair: str, reason: str) -> Dict[str, Any]:
         "ATR 15m": None,
         "current_price": None,
         "_error_reason": reason,
+        "_error_code": error_code.value if error_code is not None else None,
     }
 
 
@@ -3007,13 +3508,34 @@ def _build_pair_bundles(
     return bundles
 
 
+def _indicator_nan_reasons(
+    bundles: Mapping[str, IndicatorBundle],
+) -> List[str]:
+    """Motifs D005 (indicateurs NaN), par unité de temps.
+
+    ``has_intraday_nan`` n'a de sens que pour une boucle calculée en mode
+    intraday : il vaut toujours True pour M/W/D/4H (valeurs non calculées).
+    Le tester sur ces unités rendrait les 33 paires non tradables.
+    """
+    reasons: List[str] = []
+    for tf, bundle in bundles.items():
+        if bundle.has_nan:
+            reasons.append(f"D005: indicateur NaN ({tf})")
+        if bundle.has_momentum_nan:
+            reasons.append(f"D005: momentum NaN ({tf})")
+        if tf in ("1H", "15m") and bundle.has_intraday_nan:
+            reasons.append(f"D005: indicateur intraday NaN ({tf})")
+    return reasons
+
+
 def _compute_pair_trends(
     cache: Mapping[str, Any],
     bundles: Mapping[str, IndicatorBundle],
     pair: str,
     spot_mid: Optional[float],
     stop_event: threading.Event,
-) -> Optional[Tuple[Dict[str, str], Dict[str, int], Dict[str, float], bool]]:
+) -> Optional[Tuple[Dict[str, str], Dict[str, int], Dict[str, float], bool,
+                     Tuple[VoteSignal, ...]]]:
     trends: Dict[str, str] = {}
     scores: Dict[str, int] = {}
     atrs: Dict[str, float] = {}
@@ -3048,7 +3570,7 @@ def _compute_pair_trends(
         tri = trend_intraday(cache[tf], pair, bundles[tf], spot_mid)
         trends[tf], scores[tf], atrs[tf] = tri.direction, tri.strength, tri.atr_val
 
-    return trends, scores, atrs, degraded_daily
+    return trends, scores, atrs, degraded_daily, tuple(daily_result.votes)
 
 
 def _assemble_pair_row(
@@ -3101,17 +3623,23 @@ def analyze_pair(
     registry: SessionRegistry,
     stop_event: threading.Event,
     snapshot_to_iso: Optional[str],
+    ctx: Optional[RunContext] = None,
 ) -> Optional[Dict[str, Any]]:
-    if stop_event.is_set():
+    ctx = ctx if ctx is not None else _new_context(stop_event)
+    if ctx.cancelled():
         return None
     try:
         cache = fetch_all_data(
             pair, account_id, account_hash, access_token, registry, stop_event,
-            snapshot_to_iso,
+            snapshot_to_iso, ctx,
         )
 
         if cache.get("is_incomplete"):
-            return _empty_pair_result(pair, cache.get("error_reason", "Fetch failed"))
+            return _empty_pair_result(
+                pair,
+                cache.get("error_reason", "E020: fetch incomplet"),
+                cache.get("error_code"),
+            )
 
         degraded_reasons: List[str] = []
         if cache.get("_stale_tfs"):
@@ -3136,27 +3664,75 @@ def analyze_pair(
             degraded_reasons.append(
                 "Barres invalides écartées : %d" % _dropped
             )
+        # P0-6 : la derniere bougie close ne doit pas accuser plus d'une periode
+        # de retard (mesure depuis sa fin, fermeture hebdomadaire retiree).
+        _price_note = (cache.get("_price_notes") or {}).get("spot")
+        _market_closed = bool(
+            _price_note and _price_note.startswith("D010")
+        )
+        _now = datetime.now(UTC)
+        for _tf in ("M", "W", "D", "4H", "1H", "15m"):
+            _frame = cache.get(_tf)
+            if not isinstance(_frame, pd.DataFrame) or _frame.empty:
+                continue
+            _stale_reason = _candle_stale_reason(
+                pair, _tf, _frame.index[-1].to_pydatetime(), _now,
+                market_closed=_market_closed,
+            )
+            if _stale_reason:
+                degraded_reasons.append(_stale_reason)
+        # P0-4 : un intrant requis absent ne doit jamais produire une paire saine.
+        if _market_closed:
+            # marché fermé : l'absence d'open courant est normale ; le motif D010
+            # est ajouté plus bas avec la note de prix (une seule fois).
+            pass
+        else:
+            if cache.get("_day_open") is None:
+                degraded_reasons.append("D001: open journalier indisponible")
+            if cache.get("_week_open") is None:
+                degraded_reasons.append("D002: open hebdomadaire indisponible")
+        _w_frame = cache.get("W")
+        if isinstance(_w_frame, pd.DataFrame) and len(_w_frame) < CFG.ind.sma_macro + 1:
+            degraded_reasons.append(
+                "D003: hebdo insuffisant (%d < %d barres)"
+                % (len(_w_frame), CFG.ind.sma_macro + 1)
+            )
         degraded = bool(degraded_reasons)
 
         bundles = _build_pair_bundles(cache)
         if bundles is None:
-            return _empty_pair_result(pair, "Indicator NaN")
+            return _empty_pair_result(
+                pair, "E023: indicateur NaN", IncidentCode.DATA_NAN,
+            )
 
-        if stop_event.is_set():
+        if ctx.cancelled():
             return None
 
         spot_mid = cache.get("_spot_mid")
         if spot_mid is None:
-            degraded_reasons.append("Prix spot indisponible")
+            degraded_reasons.append(_price_note or "D009: prix spot indisponible")
+            degraded = True
+        elif _price_note:
+            degraded_reasons.append(_price_note)
             degraded = True
 
         computed = _compute_pair_trends(cache, bundles, pair, spot_mid, stop_event)
         if computed is None:
             return None
-        trends, scores, atrs, degraded_daily = computed
-        if degraded_daily:
+        trends, scores, atrs, degraded_daily, daily_votes = computed
+        _errored = [v.name for v in daily_votes if v.errored]
+        if _errored:
             degraded = True
-            degraded_reasons.append("Vote D1 critique en échec")
+            degraded_reasons.append(
+                "D004: vote(s) en erreur: " + ", ".join(_errored)
+            )
+        elif degraded_daily:
+            degraded = True
+            degraded_reasons.append("D004: tendance D1 dégradée")
+        _nan_reasons = _indicator_nan_reasons(bundles)
+        if _nan_reasons:
+            degraded = True
+            degraded_reasons.extend(_nan_reasons)
         mtf_dir, mtf_score, active_tfs = score_mtf(trends, scores)
         age = trend_age_daily(cache["D"], bundles["D"])
         stable_window = max(0, len(cache["D"]) - CFG.ind.ema_long)
@@ -3176,7 +3752,10 @@ def analyze_pair(
             instrument=pair, err=type(e).__name__, level=logging.ERROR,
             exc_info=True,
         )
-        return _empty_pair_result(pair, f"Analysis failed: {type(e).__name__}")
+        return _empty_pair_result(
+            pair, f"E999: analyse en echec ({type(e).__name__})",
+            IncidentCode.UNKNOWN,
+        )
 
 
 def _drain_executor_strict(
@@ -3192,17 +3771,19 @@ def _drain_executor_strict(
             except Exception:
                 pass
     deadline = time.monotonic() + CFG.ops.pool_drain_grace_sec
-    poll_event = threading.Event()
     while time.monotonic() < deadline:
         alive = sum(1 for f in futures if not f.done())
         if alive == 0:
             break
-        poll_event.wait(timeout=0.05)
+        time.sleep(0.05)
+    # P1-9 : ne jamais attendre un worker bloque. Les requetes sont deja bornees
+    # par l'echeance du run ; au pire CFG.ops.max_workers threads survivent
+    # jusqu'a la fin de leur requete en cours.
     try:
-        executor.shutdown(wait=True, cancel_futures=True)
+        executor.shutdown(wait=False, cancel_futures=True)
     except TypeError:
         try:
-            executor.shutdown(wait=True)
+            executor.shutdown(wait=False)
         except Exception as exc:
             _log_incident(
                 IncidentCode.EXECUTOR_CANCEL, "executor shutdown failed",
@@ -3264,9 +3845,12 @@ def _collect_pair_results(
     results: List[Dict[str, Any]],
     errors: set,
     warnings: List[str],
-) -> bool:
+    stop_event: Optional[threading.Event] = None,
+) -> Tuple[bool, bool]:
     done = 0
     timed_out = False
+    system_degraded = False
+    unknown_streak = 0
     try:
         for future in as_completed(futures, timeout=dynamic_timeout):
             inst = futures[future]
@@ -3274,7 +3858,32 @@ def _collect_pair_results(
             _safe_callback(progress_cb, "progress_cb", done / total)
             _safe_callback(status_cb, "status_cb",
                            f"GPS ({done}/{total}) — {inst.replace('_', '/')}")
+            before = len(results)
             _process_completed_future(future, inst, results, errors)
+            # C1 : echecs UNKNOWN consecutifs => run signale degrade, sans
+            # interruption des futures en cours.
+            code = (
+                results[-1].get("_error_code") if len(results) > before
+                else IncidentCode.UNKNOWN.value
+            )
+            if code == IncidentCode.UNKNOWN.value:
+                if stop_event is not None and stop_event.is_set():
+                    # annulation volontaire : ce n'est pas un echec systemique
+                    unknown_streak = 0
+                    continue
+                unknown_streak += 1
+                if (
+                    unknown_streak >= CFG.ops.max_consecutive_unknown
+                    and not system_degraded
+                ):
+                    system_degraded = True
+                    _log_incident(
+                        IncidentCode.UNKNOWN,
+                        "run degrade : echecs UNKNOWN consecutifs",
+                        count=unknown_streak, level=logging.CRITICAL,
+                    )
+            else:
+                unknown_streak = 0
     except FutureTimeoutError:
         timed_out = True
         warnings.append(
@@ -3287,7 +3896,7 @@ def _collect_pair_results(
         for f, inst in futures.items():
             if not f.done():
                 errors.add(inst)
-    return timed_out
+    return timed_out, system_degraded
 
 
 def sort_results(df: pd.DataFrame) -> pd.DataFrame:
@@ -3375,7 +3984,11 @@ def _finalize_run(
 
     for r, g, deg in zip(results, grades, degraded_list):
         if "_error_reason" in r:
-            r["Quality"] = "B"
+            # P1-14 : une paire non analysee n'a ni grade ni direction de signal.
+            r["Quality"] = None
+            r["MTF"] = None
+            r["MTF_direction"] = None
+            r["MTF_pct"] = None
             r["Tradable"] = False
             r["Tradable_reason"] = r["_error_reason"]
         else:
@@ -3425,7 +4038,8 @@ def analyze_all_core(
 
     run_controller = _get_run_controller()
     stop_event = run_controller.start_new_run()
-    registry = _get_session_registry()
+    # Lot 6 : registre de sessions propre au run, ferme en fin de run.
+    registry = _new_session_registry()
     account_hash = _hash_account(account_id)
 
     snapshot_to = datetime.now(UTC) - timedelta(seconds=_OANDA_TO_SAFETY_SEC)
@@ -3443,40 +4057,44 @@ def analyze_all_core(
         CFG.ops.analysis_timeout_sec,
         int(len(INSTRUMENTS) * 5.0 / CFG.ops.max_workers),
     )
+    # P0-1 : échéance commune à tous les fetchs du run, en deçà du timeout de
+    # collecte, pour que les workers rendent un résultat au lieu d'être coupés.
+    run_context = RunContext(
+        stop_event,
+        time.monotonic() + max(1.0, dynamic_timeout - CFG.ops.run_budget_margin_sec),
+        _get_rate_limiter(),
+        _get_candle_cache(),
+    )
 
     executor = ThreadPoolExecutor(
         max_workers=CFG.ops.max_workers, thread_name_prefix="bluestar_worker",
     )
     futures: Dict[Future, str] = {}
     timed_out = False
+    system_degraded = False
     try:
         try:
             futures = {
                 executor.submit(
                     analyze_pair, inst, account_id, account_hash, access_token,
-                    registry, stop_event, snapshot_to_iso,
+                    registry, stop_event, snapshot_to_iso, run_context,
                 ): inst
                 for inst in INSTRUMENTS
             }
-            timed_out = _collect_pair_results(
+            timed_out, system_degraded = _collect_pair_results(
                 futures, dynamic_timeout, total,
-                progress_cb, status_cb, results, errors, warnings,
+                progress_cb, status_cb, results, errors, warnings, stop_event,
             )
         finally:
             _drain_executor_strict(executor, futures, stop_event)
     finally:
         run_controller.finish_run(stop_event)
+        registry.close_all()
 
     meta["finished_at"] = datetime.now(UTC)
     meta["timed_out"] = timed_out
-    soft_errors = sum(1 for r in results if "_error_reason" in r)
-    meta["errors_count"] = len(errors) + soft_errors
-    successes = len(results) - soft_errors
-    meta["completeness"] = successes / total if total > 0 else 0.0
-    meta["degraded_pairs"] = sorted(
-        r["Paire"] for r in results
-        if r.get("_degraded") and "_error_reason" not in r
-    )
+    if system_degraded:
+        meta["system_degraded"] = True
 
     analyzed = {r["Paire"].replace("/", "_") for r in results}
     missing_pairs = set(errors)
@@ -3493,6 +4111,16 @@ def analyze_all_core(
         sample = ", ".join(e.replace("_", "/") for e in ordered[:10])
         ellipsis = " …" if len(ordered) > 10 else ""
         warnings.append(f"{len(ordered)} paire(s) non analysée(s) : {sample}{ellipsis}")
+
+    # P1-15 : les compteurs sont calculés apres reconciliation des 33 paires.
+    soft_errors = sum(1 for r in results if "_error_reason" in r)
+    meta["errors_count"] = soft_errors + len(errors)
+    successes = len(results) - soft_errors
+    meta["completeness"] = successes / total if total > 0 else 0.0
+    meta["degraded_pairs"] = sorted(
+        r["Paire"] for r in results
+        if r.get("_degraded") and "_error_reason" not in r
+    )
 
     return _finalize_run(results, errors, meta, warnings)
 
@@ -3565,14 +4193,18 @@ def _export_meta(
     }
     if not raw:
         out["meta_incomplete"] = True
+    # P1-17 : account_hash n'est plus exporte (aucun consommateur) ; il reste
+    # une cle interne de cache, jamais publiee.
     for k in (
-        "version", "env", "account_hash", "snapshot_to", "completeness",
-        "errors_count", "degraded_pairs", "timed_out",
+        "version", "env", "snapshot_to", "completeness",
+        "errors_count", "degraded_pairs", "timed_out", "system_degraded",
     ):
         if k in raw:
             out[k] = _json_scalar(raw[k])
     if "version" in out:
         out["scanner_version"] = out.pop("version")
+    # Configuration active : rend le run reproductible côté consommateur.
+    out["config"] = asdict(CFG)
     return out
 
 
@@ -3596,6 +4228,12 @@ def export_csv(df: pd.DataFrame) -> bytes:
     if not records:
         return b""
     out = pd.DataFrame(records, columns=list(records[0].keys()))
+    # P1-12 : texte décimal pour les ATR, identique à l'écran et au PDF
+    for column in _ATR_COLUMNS:
+        if column in out.columns:
+            out[column] = out[column].map(
+                lambda value: _fmt_atr_text(value) if value is not None else ""
+            )
     return out.to_csv(index=False).encode("utf-8")
 
 
@@ -3633,6 +4271,9 @@ _PDF_TREND_COLORS: Final[Tuple[
 ]] = (
     ("Retracement Bull", (125, 206, 160), (255, 255, 255)),
     ("Retracement Bear", (241, 148, 138), (255, 255, 255)),
+    # P1-21 : les libellés abrégés du PDF doivent garder leur couleur propre.
+    ("Retr. Bull",       (125, 206, 160), (255, 255, 255)),
+    ("Retr. Bear",       (241, 148, 138), (255, 255, 255)),
     ("Bull",             (46, 204, 113),  (255, 255, 255)),
     ("Bear",             (231, 76, 60),   (255, 255, 255)),
     ("Range",            (149, 165, 166), (255, 255, 255)),
@@ -3745,16 +4386,9 @@ def _pdf_fmt_value(col: str, value: Any) -> str:
             return str(int(float(value)))
         except (TypeError, ValueError):
             return str(value)
-    if col in ("ATR Daily", "ATR H4", "ATR H1", "ATR 15m"):
-        try:
-            f = float(value)
-        except (TypeError, ValueError):
-            return str(value)
-        if f >= 10:
-            return f"{f:.2f}"
-        if f >= 1:
-            return f"{f:.3f}"
-        return f"{f:.4f}"
+    if col in _ATR_COLUMNS:
+        # P1-12 : même texte qu'à l'écran et dans les exports, jamais scientifique
+        return _fmt_atr_text(value)
     text = str(value)
     if col in _TF_COLS:
         text = text.replace("Retracement ", "Retr. ")
@@ -3774,7 +4408,7 @@ def _pdf_render_header(pdf: Any, cols: Sequence[str]) -> None:
     pdf.set_font("Helvetica", "", 6.5)
 
 
-def _pdf_render_subtitle(pdf: Any, df: pd.DataFrame) -> None:
+def _pdf_render_subtitle(pdf: Any, df: pd.DataFrame, note: str = "") -> None:
     pdf.set_font("Helvetica", "", 8)
     pdf.set_text_color(71, 85, 105)
     counts = {g: 0 for g in _GRADE_ORDER}
@@ -3791,18 +4425,22 @@ def _pdf_render_subtitle(pdf: Any, df: pd.DataFrame) -> None:
         f"B+ {counts['B+']}  B {counts['B']}  |  Tradables: {tradable}  |  "
         "Tri: Grade > Tradable > NC > MTF%"
     )
+    if note:
+        line = f"{line}  |  {note}"
     pdf.cell(0, 5, _pdf_cell_text(line), align="C", **_PDF_LN)
     pdf.set_text_color(0, 0, 0)
 
 
-def create_pdf(df: pd.DataFrame) -> BytesIO:
+def create_pdf(df: pd.DataFrame, note: str = "") -> BytesIO:
     buf = BytesIO()
     if not _FPDF_AVAILABLE or FPDF is None:
         buf.write(b"PDF unavailable: fpdf2 not installed")
         buf.seek(0)
         return buf
 
-    data = sort_results(df) if not df.empty else df
+    # La vue affichée arrive déjà triée mais sans `_mtf_score` : la retrier sur
+    # le pourcentage arrondi inversait des lignes par rapport à l'écran.
+    data = sort_results(df) if "_mtf_score" in df.columns and not df.empty else df
     cols = [c for c in _PDF_COLS if c in data.columns]
 
     try:
@@ -3815,7 +4453,7 @@ def create_pdf(df: pd.DataFrame) -> BytesIO:
         pdf.set_text_color(15, 23, 42)
         pdf.cell(0, 9, _pdf_cell_text(f"BLUESTAR GPS V{APP_VERSION}"),
                  align="C", **_PDF_LN)
-        _pdf_render_subtitle(pdf, data)
+        _pdf_render_subtitle(pdf, data, note)
         pdf.ln(3)
 
         rh = 5.5
@@ -3825,8 +4463,16 @@ def create_pdf(df: pd.DataFrame) -> BytesIO:
                 pdf.add_page()
                 _pdf_render_header(pdf, cols)
             for col in cols:
-                text = _pdf_fmt_value(col, row.get(col))
-                fc, tc = _pdf_get_colors(col, text)
+                raw_value = row.get(col)
+                text = _pdf_fmt_value(col, raw_value)
+                # P1-21 : la couleur se lit sur le libellé complet, pas sur
+                # l'abréviation « Retr. » utilisée pour l'affichage.
+                color_key = (
+                    str(raw_value)
+                    if col in _TF_COLS and raw_value is not None
+                    else text
+                )
+                fc, tc = _pdf_get_colors(col, color_key)
                 pdf.set_fill_color(*fc)
                 pdf.set_text_color(*tc)
                 pdf.set_draw_color(203, 213, 225)
@@ -3844,25 +4490,12 @@ def create_pdf(df: pd.DataFrame) -> BytesIO:
         buf.seek(0)
         return buf
     except Exception as e:
+        # P1-13 : ne jamais livrer un PDF « erreur » comme un succes.
         _log_incident(
             IncidentCode.PDF_ERROR, "PDF generation failed",
             err=type(e).__name__, level=logging.ERROR, exc_info=True,
         )
-        buf2 = BytesIO()
-        try:
-            fallback = FPDF()
-            fallback.add_page()
-            fallback.set_font("Helvetica", "B", 12)
-            fallback.cell(0, 10, "PDF Generation Error", **_PDF_LN)
-            buf2.write(_pdf_bytes(fallback))
-        except Exception as exc:
-            _log_incident(
-                IncidentCode.PDF_ERROR, "fallback PDF failed",
-                err=type(exc).__name__, level=logging.ERROR,
-            )
-            buf2.write(b"PDF error")
-        buf2.seek(0)
-        return buf2
+        raise
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -4070,7 +4703,9 @@ def _cell_grade(value: Any) -> str:
 
 
 def _cell_mtf(direction: Any, pct: Any) -> str:
-    d = "Range" if _is_missing(direction) else str(direction)
+    if _is_missing(direction):
+        return '<span class="c-void">—</span>'
+    d = str(direction)
     try:
         p = 0 if _is_missing(pct) else int(float(pct))
     except (TypeError, ValueError):
@@ -4109,6 +4744,12 @@ def _cell_nc(value: Any) -> str:
     else:
         css = "ncn"
     return f'<span class="nc {css}">{n}</span>'
+
+
+def _cell_atr(value: Any) -> str:
+    if _is_missing(value):
+        return '<span class="c-void">—</span>'
+    return f'<span class="num-soft">{_esc(_fmt_atr_text(value))}</span>'
 
 
 def _cell_num(value: Any, soft: bool = False) -> str:
@@ -4152,6 +4793,8 @@ def _render_row_html(row: Mapping[str, Any], cols: Sequence[str]) -> str:
             )
         elif col in ("Age D1", "current_price"):
             cells.append(f"<td>{_cell_num(row.get(col))}</td>")
+        elif col in _ATR_COLUMNS:
+            cells.append(f"<td>{_cell_atr(row.get(col))}</td>")
         else:
             cells.append(f"<td>{_cell_num(row.get(col), soft=True)}</td>")
     return f"<tr{off}>" + "".join(cells) + "</tr>"
@@ -4274,7 +4917,10 @@ def _sidebar_config() -> Tuple[bool, bool]:
                     st.cache_data.clear()
                 except Exception as e:
                     _log.debug("Streamlit cache_data clear failed: %s", e)
-            for key in ("df", "df_ts", "df_meta", "pdf_buf", "pdf_buf_hash"):
+            for key in (
+                "df", "df_ts", "df_meta", "pdf_buf", "pdf_buf_hash",
+                "_last_run_failed",
+            ):
                 st.session_state.pop(key, None)
             st.success("Cache vidé.")
     return only_best, premium
@@ -4295,6 +4941,11 @@ def _render_metrics(df: pd.DataFrame) -> None:
 def _emit_warnings(warnings: List[str], meta: Dict[str, Any]) -> None:
     if meta.get("timed_out"):
         st.error("⏱️ Analyse interrompue — connexion OANDA dégradée.")
+    if meta.get("system_degraded"):
+        st.error(
+            "🛑 Run dégradé : échecs répétés non identifiés — "
+            "résultats à vérifier avant usage."
+        )
     completeness = meta.get("completeness", 0.0)
     if completeness < 1.0:
         st.markdown(
@@ -4332,17 +4983,27 @@ def _run_analysis_action(acc: str, tok: SecretToken) -> None:
         with st.spinner("Analyse Multi-Timeframe en cours..."):
             df, meta, warnings = analyze_all(acc, tok)
             _emit_warnings(warnings, meta)
-            if not df.empty:
+            # P1-22 : un run sans aucune paire exploitable ne remplace pas le
+            # tableau precedent ; il est signale et les exports sont coupes.
+            usable = (
+                not df.empty
+                and float(meta.get("completeness", 0.0) or 0.0) > 0.0
+            )
+            if usable:
                 st.session_state["df"] = df
                 st.session_state["df_ts"] = datetime.now(UTC)
                 st.session_state["df_meta"] = meta
                 st.session_state.pop("pdf_buf", None)
                 st.session_state.pop("pdf_buf_hash", None)
+                st.session_state["_last_run_failed"] = False
+            else:
+                st.session_state["_last_run_failed"] = True
     except Exception as exc:
         _log_incident(
             IncidentCode.UNKNOWN, "main analysis failed",
             err=type(exc).__name__, level=logging.ERROR, exc_info=True,
         )
+        st.session_state["_last_run_failed"] = True
         st.error(f"❌ Erreur critique : {type(exc).__name__}")
     finally:
         if st.session_state.get("_analysis_run_id") == run_id:
@@ -4355,18 +5016,19 @@ def _prepare_display_df(only_best: bool) -> pd.DataFrame:
     df = st.session_state["df"].copy(deep=True)
     if only_best:
         df = df[df["Quality"].isin(["A+", "A"])].copy(deep=True)
-    df = df[df["Quality"].isin(list(_GRADE_ORDER))].copy(deep=True)
     df = sort_results(df)
     return df.drop(columns=list(_INTERNAL_COLS), errors="ignore").copy(deep=True)
 
 
-def _get_pdf_buffer(df_clean: pd.DataFrame) -> BytesIO:
+def _get_pdf_buffer(df_clean: pd.DataFrame, note: str = "") -> BytesIO:
     df_hash = _hash_dataframe_for_pdf(df_clean)
+    if note:
+        df_hash = f"{df_hash}:{note}"
     if (
         st.session_state.get("pdf_buf") is None
         or st.session_state.get("pdf_buf_hash") != df_hash
     ):
-        st.session_state["pdf_buf"] = create_pdf(df_clean)
+        st.session_state["pdf_buf"] = create_pdf(df_clean, note)
         st.session_state["pdf_buf_hash"] = df_hash
     buf: BytesIO = st.session_state["pdf_buf"]
     try:
@@ -4376,19 +5038,48 @@ def _get_pdf_buffer(df_clean: pd.DataFrame) -> BytesIO:
     return buf
 
 
+def _export_timestamp(meta: Any) -> str:
+    """Horodatage des fichiers : instant du snapshot, pas du rendu (P1-16)."""
+    raw = meta.get("snapshot_to") if isinstance(meta, Mapping) else None
+    if isinstance(raw, str) and raw:
+        try:
+            return datetime.fromisoformat(
+                raw.replace("Z", "+00:00")
+            ).strftime("%Y%m%d_%H%M")
+        except ValueError:
+            pass
+    return datetime.now(UTC).strftime("%Y%m%d_%H%M")
+
+
 def _render_downloads(
     df_clean: pd.DataFrame,
     df_full: Optional[pd.DataFrame] = None,
+    enabled: bool = True,
 ) -> None:
+    if not enabled:
+        st.info("Téléchargements désactivés : le dernier run a échoué.")
+        return
     df_data = df_full if df_full is not None else df_clean
-    ts = datetime.now().strftime("%Y%m%d_%H%M")
+    ts = _export_timestamp(st.session_state.get("df_meta"))
+    note = ""
+    if df_full is not None and len(df_clean) != len(df_data):
+        note = f"vue filtrée : {len(df_clean)}/{len(df_data)} instruments"
     c1, c2, c3 = st.columns(3)
     with c1:
-        st.download_button(
-            "📄 PDF", data=_get_pdf_buffer(df_clean),
-            file_name=f"Bluestar_GPS_{ts}.pdf",
-            mime="application/pdf", width="stretch",
-        )
+        try:
+            pdf_bytes = _get_pdf_buffer(df_clean, note).getvalue()
+        except Exception as exc:  # P1-13 : aucun téléchargement en cas d'échec
+            _log_incident(
+                IncidentCode.PDF_ERROR, "PDF export failed",
+                err=type(exc).__name__, level=logging.ERROR,
+            )
+            st.error(f"📄 PDF indisponible : {type(exc).__name__}")
+        else:
+            st.download_button(
+                "📄 PDF", data=pdf_bytes,
+                file_name=f"Bluestar_GPS_{ts}.pdf",
+                mime="application/pdf", width="stretch",
+            )
     with c2:
         st.download_button(
             "📊 CSV", data=export_csv(df_data),
@@ -4408,9 +5099,13 @@ def _render_interactive_table(df_clean: pd.DataFrame) -> None:
     if "Tradable_reason" in df_clean.columns:
         cols_present.append("Tradable_reason")
     num_cols = [c for c in _NUMERIC_DISPLAY_COLS if c in cols_present]
+    formatters = {
+        c: (_fmt_atr_text if c in _ATR_COLUMNS else _fmt_display_num)
+        for c in num_cols
+    }
     styled = (
         df_clean[cols_present].style
-        .format({c: _fmt_display_num for c in num_cols}, na_rep="—")
+        .format(formatters, na_rep="—")
         .apply(_style_quality, axis=0)
         .apply(_style_nc, axis=0)
         .map(_style_trend)
@@ -4428,6 +5123,7 @@ def _init_session_state() -> None:
         "_analysis_run_id": None,
         "_analysis_running": False,
         "_analysis_started_at": None,
+        "_last_run_failed": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -4479,6 +5175,14 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
 
+    run_failed = bool(st.session_state.get("_last_run_failed"))
+    if run_failed:
+        st.markdown(
+            "<div class='stale-warning'>⚠️ <b>Dernier run en échec</b> — "
+            "tableau du run précédent conservé, téléchargements désactivés.</div>",
+            unsafe_allow_html=True,
+        )
+
     df_clean = _prepare_display_df(only_best)
     if df_clean.empty:
         st.info("Aucun résultat à afficher pour les filtres actuels.")
@@ -4493,7 +5197,7 @@ def main() -> None:
         _render_interactive_table(df_clean)
 
     st.write("")
-    _render_downloads(df_clean, st.session_state["df"])
+    _render_downloads(df_clean, st.session_state["df"], enabled=not run_failed)
 
 
 if __name__ == "__main__":
