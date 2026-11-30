@@ -34,6 +34,7 @@
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import html as _html
 import json
@@ -891,10 +892,19 @@ _TF_PERIODS: Final[Mapping[str, timedelta]] = {
 
 
 def _add_month(dt: datetime) -> datetime:
+    """Ajoute un mois calendaire à ``dt``.
+
+    Le dernier jour du mois **cible** borne le jour (31 oct → 30 nov, pas un
+    « 31 novembre » invalide). Les bougies mensuelles OANDA (alignées 17:00 NY)
+    s'ouvrent le dernier jour du mois précédent : une date en fin de mois reste
+    ancrée en fin de mois (30 sept → 31 oct).
+    """
     year = dt.year + (1 if dt.month == 12 else 0)
     month = 1 if dt.month == 12 else dt.month + 1
-    last_day = (dt.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-    return dt.replace(year=year, month=month, day=min(dt.day, last_day.day))
+    cur_last = calendar.monthrange(dt.year, dt.month)[1]
+    new_last = calendar.monthrange(year, month)[1]
+    day = new_last if dt.day >= cur_last else min(dt.day, new_last)
+    return dt.replace(year=year, month=month, day=day)
 
 
 def _candle_period(tf: str, opened_at: datetime) -> timedelta:
