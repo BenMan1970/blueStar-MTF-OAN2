@@ -665,7 +665,7 @@ EXPORT_COLS: Final[Tuple[str, ...]] = (
 DISPLAY_COLS: Final[Tuple[str, ...]] = (
     "Paire", "Quality", "MTF", "M", "W", "D", "4H", "1H", "15m",
     "NC", "Age D1", "current_price",
-    "ATR Daily", "ATR H4", "ATR H1", "ATR 15m", "Tradable",
+    "ATR Daily", "ATR H4", "ATR H1", "ATR 15m",
 )
 
 _DISPLAY_HEADERS: Final[Mapping[str, str]] = {
@@ -4826,7 +4826,7 @@ def render_premium_table(df: pd.DataFrame) -> str:
         '<div class="bs-foot">'
         "<span>Tri : Grade › Tradable › NC › MTF %</span>"
         "<span>Chips pleines = tendance franche · italique = retracement</span>"
-        "<span>Lignes atténuées = non tradables (survolez le statut)</span>"
+        "<span>Lignes atténuées = non tradables</span>"
         "</div>"
     )
     return (
@@ -5106,8 +5106,6 @@ def _render_downloads(
 
 def _render_interactive_table(df_clean: pd.DataFrame) -> None:
     cols_present = [c for c in DISPLAY_COLS if c in df_clean.columns]
-    if "Tradable_reason" in df_clean.columns:
-        cols_present.append("Tradable_reason")
     num_cols = [c for c in _NUMERIC_DISPLAY_COLS if c in cols_present]
     formatters = {
         c: (_fmt_atr_text if c in _ATR_COLUMNS else _fmt_display_num)
